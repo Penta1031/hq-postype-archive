@@ -181,7 +181,11 @@ async function collectConfiguredSourceLinks(context: Awaited<ReturnType<typeof c
 
   const links: ProcessTarget[] = [];
   for (const source of sources) {
-    const found = await collectPostLinks(context, source.source_url);
+    const found = await collectPostLinks(context, source.source_url, async (link) => {
+      const existing = await getExistingArchive(link.url, link.postypePostId);
+      if (!existing) return "new";
+      return existing.deleted_at ? "deleted" : "known";
+    });
     links.push(...found);
     await markSourceChecked(source.source_url);
   }

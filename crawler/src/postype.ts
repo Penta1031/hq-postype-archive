@@ -14,46 +14,102 @@ export async function createPostypeContext() {
   return { browser, context };
 }
 
-export async function collectPostLinks(context: BrowserContext, sourceUrl: string) {
+type KnownState = "new" | "known" | "deleted";
+
+// The feed is newest-first. Always read the first few screens, then keep
+// scrolling until almost every recent post is already archived, so posts that
+// were pushed down while the crawler was off are still picked up.
+const BASE_SCROLLS = 4;
+const MAX_SCROLLS = 100;
+const CAUGHT_UP_WINDOW = 30;
+const CAUGHT_UP_KNOWN = 27;
+const MAX_IDLE_SCROLLS = 6;
+
+export function isCaughtUp(states: KnownState[]) {
+  const recent = states.slice(-CAUGHT_UP_WINDOW);
+  return recent.length === CAUGHT_UP_WINDOW
+    && recent.filter((state) => state !== "new").length >= CAUGHT_UP_KNOWN;
+}
+
+export async function collectPostLinks(
+  context: BrowserContext,
+  sourceUrl: string,
+  lookup: (link: PostLink) => Promise<KnownState>,
+) {
   const page = await context.newPage();
+  const seen = new Set<string>();
+  const states: KnownState[] = [];
+  const postLinks: PostLink[] = [];
+  let scrolls = 0;
+  let idle = 0;
+  let stopReason = "max_scrolls";
   try {
     await page.goto(sourceUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await settleAndScroll(page);
-    const candidates = await page.locator("a[href]").evaluateAll((links) =>
-      links.map((link) => {
-        const anchor = link as HTMLAnchorElement;
-        let cardText = (anchor.innerText || anchor.textContent || "").trim();
-        let parent = anchor.parentElement;
-        for (let depth = 0; depth < 5 && parent; depth += 1, parent = parent.parentElement) {
-          const text = (parent.innerText || "").trim();
-          if (text.length >= cardText.length && text.length <= 1600) cardText = text;
-          if (parent.matches("article, li")) break;
-        }
-        const sectionText = (anchor.closest("section")?.textContent || "").trim();
-        return {
-          href: anchor.href,
-          contextText: [cardText, sectionText.length <= 2500 ? sectionText : ""].filter(Boolean).join("\n"),
-        };
-      })
-    );
-    const postLinks: PostLink[] = [];
-    for (const candidate of candidates) {
-      const url = normalizePostUrl(candidate.href, sourceUrl);
-      if (!url || !/\/post\/\d+/.test(url) || isPromotionalCandidate(url, candidate.contextText)) continue;
-      // A source feed can include recommended or unrelated links. Only keep a
-      // link when the card/source context explicitly identifies it as 혚쾌.
-      if (!hasHyeopkwaeEvidence(candidate.contextText)) continue;
-      postLinks.push({
-        url,
-        postypePostId: postypePostIdFromUrl(url),
-        sourceUrl,
-        targetEvidence: compactText(candidate.contextText, 2_500),
-      });
+    await page.waitForTimeout(1500);
+    for (;;) {
+      const fresh = (await readPostLinks(page, sourceUrl)).filter((link) => !seen.has(link.url));
+      for (const link of fresh) {
+        seen.add(link.url);
+        const state = await lookup(link);
+        states.push(state);
+        // Deep scrolling must not bring back older posts an admin deleted.
+        if (state === "deleted" && scrolls > BASE_SCROLLS) continue;
+        postLinks.push(link);
+      }
+      idle = fresh.length ? 0 : idle + 1;
+      if (scrolls >= BASE_SCROLLS) {
+        if (isCaughtUp(states)) { stopReason = "caught_up"; break; }
+        if (idle >= MAX_IDLE_SCROLLS) { stopReason = "end_of_feed"; break; }
+        if (scrolls >= MAX_SCROLLS) break;
+      }
+      await page.mouse.wheel(0, 1800);
+      await page.waitForTimeout(900);
+      scrolls += 1;
     }
-    return uniqueBy(postLinks, (item) => item.url);
+    console.log(`SOURCE_SCAN ${JSON.stringify({
+      sourceUrl, scrolls, stopReason, seen: seen.size,
+      new: states.filter((state) => state === "new").length,
+      deleted: states.filter((state) => state === "deleted").length,
+    })}`);
+    return postLinks;
   } finally {
     await page.close();
   }
+}
+
+async function readPostLinks(page: Page, sourceUrl: string) {
+  const candidates = await page.locator("a[href]").evaluateAll((links) =>
+    links.map((link) => {
+      const anchor = link as HTMLAnchorElement;
+      let cardText = (anchor.innerText || anchor.textContent || "").trim();
+      let parent = anchor.parentElement;
+      for (let depth = 0; depth < 5 && parent; depth += 1, parent = parent.parentElement) {
+        const text = (parent.innerText || "").trim();
+        if (text.length >= cardText.length && text.length <= 1600) cardText = text;
+        if (parent.matches("article, li")) break;
+      }
+      const sectionText = (anchor.closest("section")?.textContent || "").trim();
+      return {
+        href: anchor.href,
+        contextText: [cardText, sectionText.length <= 2500 ? sectionText : ""].filter(Boolean).join("\n"),
+      };
+    })
+  );
+  const postLinks: PostLink[] = [];
+  for (const candidate of candidates) {
+    const url = normalizePostUrl(candidate.href, sourceUrl);
+    if (!url || !/\/post\/\d+/.test(url) || isPromotionalCandidate(url, candidate.contextText)) continue;
+    // A source feed can include recommended or unrelated links. Only keep a
+    // link when the card/source context explicitly identifies it as 혚쾌.
+    if (!hasHyeopkwaeEvidence(candidate.contextText)) continue;
+    postLinks.push({
+      url,
+      postypePostId: postypePostIdFromUrl(url),
+      sourceUrl,
+      targetEvidence: compactText(candidate.contextText, 2_500),
+    });
+  }
+  return uniqueBy(postLinks, (item) => item.url);
 }
 
 const PROMOTION_MARKERS = /(?:^|\s)광고(?:\s|$)|프로모션|협찬|제휴|공동\s*구매|공구|굿즈\s*(?:판매|공구|예약|출시)|(?:판매|모집)\s*(?:공지|안내)|포스타입\s*(?:공식|이벤트|프로모션|포인트)|포인트\s*충전|보너스\s*코인|세계관\s*메이커|오픈\s*채널\s*랭킹|공식\s*커뮤니티|재방문\s*많은\s*리퀘스트|좋아서\s*또\s*왔어요|바라바라/iu;
@@ -82,14 +138,6 @@ export function isExcludedPost(post: ExtractedPost) {
   // Re-check after opening the post. The pairing must be explicitly visible
   // either in its own metadata/body or in the source-card evidence.
   return !hasHyeopkwaeEvidence([metadata, post.bodyText].join("\n"));
-}
-
-async function settleAndScroll(page: Page) {
-  await page.waitForTimeout(1500);
-  for (let index = 0; index < 4; index += 1) {
-    await page.mouse.wheel(0, 1800);
-    await page.waitForTimeout(900);
-  }
 }
 
 export async function extractPost(context: BrowserContext, link: PostLink): Promise<ExtractedPost> {
