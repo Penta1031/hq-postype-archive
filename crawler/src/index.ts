@@ -107,6 +107,7 @@ async function main() {
   } catch (error) {
     summary.status = "failed";
     summary.errorMessage = error instanceof Error ? error.message : String(error);
+    console.error(`CRAWL_FAILED ${summary.errorMessage}`);
     await finishRun(runId, {
       status: "failed",
       found_count: summary.foundCount,
