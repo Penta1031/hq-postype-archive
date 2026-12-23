@@ -16,19 +16,25 @@ export async function createPostypeContext() {
 
 type KnownState = "new" | "known" | "deleted";
 
-// The feed is newest-first. Always read the first few screens, then keep
-// scrolling until almost every recent post is already archived, so posts that
-// were pushed down while the crawler was off are still picked up.
-const BASE_SCROLLS = 4;
-const MAX_SCROLLS = 100;
-const CAUGHT_UP_WINDOW = 30;
-const CAUGHT_UP_KNOWN = 27;
-const MAX_IDLE_SCROLLS = 6;
+// Postype search shows 12 posts per page, newest first. Keep turning pages
+// until almost every recent post is already archived, so posts pushed to later
+// pages while the crawler was off are still picked up.
+const MAX_PAGES = 20;
+const CAUGHT_UP_WINDOW = 24;
+const CAUGHT_UP_KNOWN = 22;
 
 export function isCaughtUp(states: KnownState[]) {
   const recent = states.slice(-CAUGHT_UP_WINDOW);
   return recent.length === CAUGHT_UP_WINDOW
     && recent.filter((state) => state !== "new").length >= CAUGHT_UP_KNOWN;
+}
+
+export function sourcePageUrl(sourceUrl: string, pageNumber: number) {
+  if (pageNumber === 1) return sourceUrl;
+  const url = new URL(sourceUrl);
+  if (!url.pathname.startsWith("/search/post")) return "";
+  url.searchParams.set("page", String(pageNumber));
+  return url.toString();
 }
 
 export async function collectPostLinks(
@@ -40,40 +46,58 @@ export async function collectPostLinks(
   const seen = new Set<string>();
   const states: KnownState[] = [];
   const postLinks: PostLink[] = [];
-  let scrolls = 0;
-  let idle = 0;
-  let stopReason = "max_scrolls";
+  let pages = 0;
+  let stopReason = "max_pages";
   try {
-    await page.goto(sourceUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page.waitForTimeout(1500);
-    for (;;) {
-      const fresh = (await readPostLinks(page, sourceUrl)).filter((link) => !seen.has(link.url));
+    for (let pageNumber = 1; pageNumber <= MAX_PAGES; pageNumber += 1) {
+      const url = sourcePageUrl(sourceUrl, pageNumber);
+      if (!url) { stopReason = "single_page"; break; }
+      const fresh = (await openAndReadPostLinks(page, url, sourceUrl)).filter((link) => !seen.has(link.url));
+      pages = pageNumber;
       for (const link of fresh) {
         seen.add(link.url);
         const state = await lookup(link);
         states.push(state);
-        // Deep scrolling must not bring back older posts an admin deleted.
-        if (state === "deleted" && scrolls > BASE_SCROLLS) continue;
+        // Later pages must not bring back older posts an admin deleted.
+        if (state === "deleted" && pageNumber > 1) continue;
         postLinks.push(link);
       }
-      idle = fresh.length ? 0 : idle + 1;
-      if (scrolls >= BASE_SCROLLS) {
-        if (isCaughtUp(states)) { stopReason = "caught_up"; break; }
-        if (idle >= MAX_IDLE_SCROLLS) { stopReason = "end_of_feed"; break; }
-        if (scrolls >= MAX_SCROLLS) break;
-      }
-      await page.mouse.wheel(0, 1800);
-      await page.waitForTimeout(900);
-      scrolls += 1;
+      if (!fresh.length) { stopReason = "end_of_feed"; break; }
+      if (isCaughtUp(states)) { stopReason = "caught_up"; break; }
     }
     console.log(`SOURCE_SCAN ${JSON.stringify({
-      sourceUrl, scrolls, stopReason, seen: seen.size,
+      pages, stopReason, seen: seen.size,
       new: states.filter((state) => state === "new").length,
       deleted: states.filter((state) => state === "deleted").length,
+      sourceUrl,
     })}`);
     return postLinks;
   } finally {
     await page.close();
+  }
+}
+
+async function openAndReadPostLinks(page: Page, url: string, sourceUrl: string) {
+  // Postype occasionally navigates on its own while loading, which breaks the
+  // read. One reload is enough to recover.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      await settleAndScroll(page);
+      return uniqueBy(await readPostLinks(page, sourceUrl), (item) => item.url);
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      console.warn(`SOURCE_RETRY ${attempt}: ${error instanceof Error ? error.message : String(error)}`);
+      await page.waitForTimeout(3000);
+    }
+  }
+}
+
+async function settleAndScroll(page: Page) {
+  await page.waitForTimeout(1500);
+  for (let index = 0; index < 4; index += 1) {
+    await page.mouse.wheel(0, 1800);
+    await page.waitForTimeout(900);
   }
 }
 
