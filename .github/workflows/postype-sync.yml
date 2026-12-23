@@ -86,3 +86,15 @@ jobs:
           AI_BACKFILL_LIMIT: ${{ vars.AI_BACKFILL_LIMIT || '5000' }}
           AI_BACKFILL_DELAY_MS: ${{ vars.AI_BACKFILL_DELAY_MS || '800' }}
           RETRY_FAILED_AI: ${{ vars.RETRY_FAILED_AI || 'true' }}
+
+  # GitHub disables scheduled workflows in public repos after 60 days without
+  # commits. Re-enabling the workflow on each run resets that timer.
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/postype-sync.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
