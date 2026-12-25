@@ -124,8 +124,9 @@ export function buildSeriesCatalog(rows: SeriesRow[]): KnownSeries[] {
   return catalog;
 }
 
-const EPISODE_SUFFIX = /^(?:(?:시즌|season)?(\d{1,2})(?:기|부))?(?:ep|episode|chapter|chap|ch|part)?(\d{1,3}|上|中|下|상|중|하|외전|번외|에필로그|프롤로그|특별편|epilogue|prologue)?(\d{1,2})?(?:화|편|회)?(?:完|완|완결|final)?$/iu;
+const EPISODE_SUFFIX = /^(?:(?:시즌|season)?(\d{1,2})(?:기|부))?(?:ep|episode|chapter|chap|ch|part)?(\d{1,3}|(?:上|中|下|외전|번외|에필로그|프롤로그|특별편|epilogue|prologue|상|중|하)\d{0,2})?(?:화|편|회)?(?:完|완|완결|final)?$/iu;
 
+// A name ending in digits is skipped, because "261" + "102" may just be a date.
 // Finds the archived series a title continues: same author, and a title that is
 // the series name followed only by an episode marker.
 export function matchKnownSeries(title: string, source: AuthorSource, catalog: KnownSeries[], suggestedName = "") {
@@ -135,11 +136,11 @@ export function matchKnownSeries(title: string, source: AuthorSource, catalog: K
   const matches = catalog
     .filter((series) => ids.some((id) => series.authors.has(id)))
     .flatMap((series) => {
-      const suffix = titleKey.startsWith(series.key) ? titleKey.slice(series.key.length).match(EPISODE_SUFFIX) : null;
+      const suffix = titleKey.startsWith(series.key) && !/\d$/.test(series.key) ? titleKey.slice(series.key.length).match(EPISODE_SUFFIX) : null;
       const isEpisode = Boolean(suffix && suffix[0]);
       if (!isEpisode && suggestedKey !== series.key) return [];
       const volume = isEpisode && suffix
-        ? [suffix[1] ? `${suffix[1]}기` : "", `${suffix[2] || ""}${suffix[3] || ""}`].filter(Boolean).join(" ")
+        ? [suffix[1] ? `${suffix[1]}기` : "", suffix[2] || ""].filter(Boolean).join(" ")
         : "";
       return [{ series, volume }];
     });

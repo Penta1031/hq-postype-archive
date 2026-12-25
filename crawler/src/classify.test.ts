@@ -41,9 +41,10 @@ const catalog = buildSeriesCatalog([
   row({ link: "https://www.postype.com/@tternut/post/5" }),
   row({ author: "다른작가", link: "https://www.postype.com/@other/post/9", genres: "학원물" }),
   row({ series_name: "비공개작", admin_reviewed: false }),
+  row({ series_name: "혚쾌, 261" }),
   row({ series_name: "언택트", published_date: "2020-01-01" }),
 ]);
-assert.equal(catalog.length, 4);
+assert.equal(catalog.length, 5);
 const tternut = { author: "이름바꿈", link: "https://www.postype.com/@tternut/post/6" };
 const matched = (title: string, name = "") => {
   const found = matchKnownSeries(title, tternut, catalog, name);
@@ -56,6 +57,8 @@ assert.deepEqual(matched("언택트 2기 3"), ["언택트", "2기 3"]);
 assert.deepEqual(matched("전혀 다른 제목", "light in the dark"), ["Light in the Dark", ""]);
 assert.equal(matched("Light in the Darkness 1"), null);
 assert.equal(matched("Fromm.멩"), null);
+assert.equal(matched("혚쾌, 261102"), null);
+assert.equal(matched("언택트 1031"), null);
 assert.equal(matchKnownSeries("Light in the Dark 6", { author: "모르는작가", link: "https://www.postype.com/@who/post/6" }, catalog), null);
 
 const patchFor = (title: string, publish: boolean) => {
@@ -70,7 +73,7 @@ assert.equal(patchFor("비공개작 2", true).admin_reviewed, undefined);
 assert.equal(patchFor("Light in the Dark 7 (完)", true).serialization_status, "완결");
 assert.deepEqual(
   seriesToFollow(catalog, new Date("2026-12-25")).map((series) => series.latest.link),
-  ["https://www.postype.com/@tternut/post/5", "https://www.postype.com/@other/post/9"],
+  ["https://www.postype.com/@tternut/post/5", "https://www.postype.com/@other/post/9", "https://www.postype.com/@tternut/post/1"],
 );
 
 console.log("title series inference and adult status tests passed");
