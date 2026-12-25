@@ -1,8 +1,9 @@
 import { sendDiscord } from "./discord.js";
 import { classificationRow, classifyPost, configureFilterTaxonomy } from "./classify.js";
-import { collectPostLinks, createPostypeContext, extractPost, isExcludedPost } from "./postype.js";
-import { titleSeriesPatch } from "./series.js";
-import { backfillUnreviewedTitleSeries, createRun, finishRun, getEnabledSources, getExistingArchive, getFilterConfig, getUnreviewedAiCandidates, insertArchiveRow, markSourceChecked, updateArchiveRow } from "./supabase.js";
+import { collectPostLinks, createPostypeContext, extractPost, followNextPosts, isExcludedPost } from "./postype.js";
+import { buildSeriesCatalog, continuedSeriesPatch, matchKnownSeries, seriesToFollow, titleSeriesPatch } from "./series.js";
+import type { KnownSeries } from "./series.js";
+import { backfillUnreviewedTitleSeries, createRun, finishRun, getEnabledSources, getExistingArchive, getFilterConfig, getSeriesRows, getUnreviewedAiCandidates, insertArchiveRow, markSourceChecked, updateArchiveRow } from "./supabase.js";
 import type { RunSummary } from "./types.js";
 import { normalizePostUrl, optionalEnv, postypePostIdFromUrl, truthyEnv, uniqueBy } from "./utils.js";
 
@@ -12,6 +13,8 @@ type ProcessTarget = {
   sourceUrl: string;
   targetEvidence: string;
 };
+
+const SERIES_FOLLOW_SOURCE = "series-follow";
 
 async function main() {
   const runId = await createRun();
@@ -23,16 +26,19 @@ async function main() {
     insertedCount: 0,
     reviewPendingCount: 0,
     failedCount: 0,
+    publishedCount: 0,
     newPosts: [],
   };
 
   const { browser, context } = await createPostypeContext();
   try {
     configureFilterTaxonomy(await getFilterConfig());
+    const catalog = buildSeriesCatalog(await getSeriesRows());
+    const autoPublish = truthyEnv("SERIES_AUTO_PUBLISH", true);
     const runFullAiBackfill = truthyEnv("AI_BACKFILL_UNREVIEWED");
     const retryFailedAi = truthyEnv("RETRY_FAILED_AI", true);
     if (runFullAiBackfill || retryFailedAi) {
-      const result = await classifyExistingUnreviewed(context, runFullAiBackfill);
+      const result = await classifyExistingUnreviewed(context, runFullAiBackfill, catalog);
       summary.reviewPendingCount += result.classifiedCount;
       summary.failedCount += result.failedCount;
       console.log(`AI_BACKFILL ${JSON.stringify(result)}`);
@@ -41,12 +47,16 @@ async function main() {
     const manualPostUrl = optionalEnv("MANUAL_POST_URL");
     const links: ProcessTarget[] = manualPostUrl
       ? manualPostUrl.split(/[\s,]+/).map((url) => url.trim()).filter(Boolean).map(manualPostLink)
-      : await collectConfiguredSourceLinks(context);
+      : [...await collectConfiguredSourceLinks(context), ...await collectSeriesEpisodes(context, catalog)];
 
     const candidates = uniqueBy(links, (item) => item.postypePostId ? String(item.postypePostId) : item.url);
     const newLinks: ProcessTarget[] = [];
+    const restoredUrls = new Set<string>();
     for (const link of candidates) {
       const existing = await getExistingArchive(link.url, link.postypePostId);
+      // Following a series must not bring back an episode an admin deleted.
+      if (existing?.deleted_at && link.sourceUrl === SERIES_FOLLOW_SOURCE) continue;
+      if (existing?.deleted_at) restoredUrls.add(link.url);
       if (!existing || existing.deleted_at) newLinks.push(link);
     }
 
@@ -59,7 +69,19 @@ async function main() {
           summary.foundCount = Math.max(0, summary.foundCount - 1);
           continue;
         }
+        const mayPublish = autoPublish && !restoredUrls.has(link.url);
         if (post.crawlStatus !== "success") {
+          const match = post.crawlStatus === "purchase_required" ? matchKnownSeries(post.title, post, catalog) : null;
+          if (match) {
+            const patch = continuedSeriesPatch(post.title, match, mayPublish);
+            const inserted = await insertArchiveRow(post, {
+              ai_status: "skipped",
+              ai_note: "유료 회차로 AI 분류 생략, 시리즈 정보 이어받음",
+              ...patch,
+            });
+            recordInserted(summary, inserted, post, patch.admin_reviewed === true);
+            continue;
+          }
           await insertArchiveRow(post, {
             ai_status: "skipped",
             ai_note: "본문 접근 불가로 AI 분류 생략",
@@ -71,21 +93,20 @@ async function main() {
         }
 
         let aiPatch: Record<string, unknown>;
+        let aiSucceeded = false;
         try {
           aiPatch = classificationRow(await classifyPost(post));
+          aiSucceeded = true;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           aiPatch = { ai_status: "failed", ai_note: `AI 분류 실패: ${message}`.slice(0, 500) };
           summary.failedCount += 1;
         }
-        const inserted = await insertArchiveRow(post, { ...aiPatch, admin_reviewed: false });
-        summary.insertedCount += 1;
-        summary.reviewPendingCount += 1;
-        summary.newPosts.push({
-          title: inserted.title || post.title,
-          author: inserted.author || post.author,
-          link: inserted.link || post.link,
-        });
+        const match = matchKnownSeries(post.title, post, catalog, String(aiPatch.series_name || ""));
+        const seriesPatch = match ? continuedSeriesPatch(post.title, match, mayPublish && aiSucceeded) : {};
+        const row = { ...aiPatch, admin_reviewed: false, ...seriesPatch };
+        const inserted = await insertArchiveRow(post, row);
+        recordInserted(summary, inserted, post, row.admin_reviewed === true);
       } catch (error) {
         summary.failedCount += 1;
         const message = error instanceof Error ? error.message : String(error);
@@ -127,6 +148,7 @@ async function main() {
 async function classifyExistingUnreviewed(
   context: Awaited<ReturnType<typeof createPostypeContext>>["context"],
   includeSkipped: boolean,
+  catalog: KnownSeries[],
 ) {
   const limit = Number(optionalEnv("AI_BACKFILL_LIMIT", "5000"));
   const delayMs = Math.max(0, Number(optionalEnv("AI_BACKFILL_DELAY_MS", "800")) || 0);
@@ -150,8 +172,12 @@ async function classifyExistingUnreviewed(
         await updateArchiveRow(row.id, { ai_status: "excluded", ai_note: "제외 대상 글로 AI 분류 생략" });
         continue;
       }
+      const classified = classificationRow(await classifyPost(post));
+      const match = matchKnownSeries(post.title, post, catalog, classified.series_name);
+      // Older private posts keep waiting for the admin; only their series info is filled in.
       await updateArchiveRow(row.id, {
-        ...classificationRow(await classifyPost(post)),
+        ...classified,
+        ...(match ? continuedSeriesPatch(post.title, match, false) : {}),
         crawled_at: new Date().toISOString(),
         crawl_status: "success",
         crawl_error: null,
@@ -170,6 +196,58 @@ async function classifyExistingUnreviewed(
   }
 
   return { candidateCount: candidates.length, classifiedCount, failedCount };
+}
+
+function recordInserted(
+  summary: RunSummary,
+  inserted: { title: string; author: string; link: string },
+  post: { title: string; author: string; link: string },
+  published: boolean,
+) {
+  summary.insertedCount += 1;
+  if (published) summary.publishedCount += 1;
+  else summary.reviewPendingCount += 1;
+  summary.newPosts.push({
+    title: inserted.title || post.title,
+    author: inserted.author || post.author,
+    link: inserted.link || post.link,
+    published,
+  });
+}
+
+async function collectSeriesEpisodes(
+  context: Awaited<ReturnType<typeof createPostypeContext>>["context"],
+  catalog: KnownSeries[],
+) {
+  const budget = { pages: Math.max(0, Number(optionalEnv("SERIES_FOLLOW_MAX_PAGES", "400")) || 0) };
+  const targets = seriesToFollow(catalog);
+  const links: ProcessTarget[] = [];
+  let checked = 0;
+  let failed = 0;
+  for (const series of targets) {
+    if (budget.pages <= 0) break;
+    try {
+      const episodes = await followNextPosts(
+        context,
+        series.latest.link || "",
+        (link) => matchKnownSeries(link.title, { author: series.latest.author, link: link.url }, [series]) !== null,
+        budget,
+      );
+      links.push(...episodes.map((episode) => ({
+        url: episode.url,
+        postypePostId: postypePostIdFromUrl(episode.url),
+        sourceUrl: SERIES_FOLLOW_SOURCE,
+        targetEvidence: `혚쾌 시리즈 ${series.name}`,
+      })));
+      checked += 1;
+    } catch (error) {
+      // One unreachable series must not stop the daily sync.
+      failed += 1;
+      console.warn(`SERIES_FOLLOW_FAILED ${series.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  console.log(`SERIES_FOLLOW ${JSON.stringify({ series: targets.length, checked, failed, episodes: links.length, pagesLeft: budget.pages })}`);
+  return links;
 }
 
 function sleep(ms: number) {
@@ -216,6 +294,7 @@ main().catch(async (error) => {
     foundCount: 0,
     insertedCount: 0,
     reviewPendingCount: 0,
+    publishedCount: 0,
     failedCount: 1,
     errorMessage: error instanceof Error ? error.message : String(error),
     newPosts: [],

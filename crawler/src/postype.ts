@@ -77,6 +77,50 @@ export async function collectPostLinks(
   }
 }
 
+export type EpisodeLink = { url: string; title: string };
+
+// A post page links to the channel's next post. Walking those links finds new
+// episodes even when the author left the pairing tag off.
+export async function followNextPosts(
+  context: BrowserContext,
+  startUrl: string,
+  isEpisode: (link: EpisodeLink) => boolean,
+  budget: { pages: number },
+) {
+  const MAX_EPISODES = 30;
+  const MAX_UNRELATED = 4;
+  const episodes: EpisodeLink[] = [];
+  const visited = new Set<string>();
+  const page = await context.newPage();
+  let url = startUrl;
+  let unrelated = 0;
+  try {
+    while (budget.pages > 0 && unrelated <= MAX_UNRELATED && episodes.length < MAX_EPISODES && !visited.has(url)) {
+      visited.add(url);
+      budget.pages -= 1;
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      const next = page.locator("a[href*='/post/']").filter({ hasText: /^\s*다음/ }).first();
+      const found = await next.waitFor({ state: "attached", timeout: 6_000 }).then(() => true, () => false);
+      if (!found) break;
+      const href = await next.getAttribute("href");
+      const title = compactText(await next.locator("h1, h2, h3, h4, h5, h6").first().innerText({ timeout: 2_000 }).catch(() => ""), 300);
+      const nextUrl = normalizePostUrl(href || "", page.url());
+      if (!nextUrl || !postypePostIdFromUrl(nextUrl)) break;
+      const link = { url: nextUrl, title };
+      if (isEpisode(link)) {
+        episodes.push(link);
+        unrelated = 0;
+      } else {
+        unrelated += 1;
+      }
+      url = nextUrl;
+    }
+    return episodes;
+  } finally {
+    await page.close();
+  }
+}
+
 async function openAndReadPostLinks(page: Page, url: string, sourceUrl: string) {
   // Postype occasionally navigates on its own while loading, which breaks the
   // read. One reload is enough to recover.
@@ -178,8 +222,9 @@ export async function extractPost(context: BrowserContext, link: PostLink): Prom
     const accessStatus = accessProblem(rawText);
     const bodyText = await extractBodyText(page);
 
-    if (accessStatus && bodyText.length < 500) {
-      return deniedPost(link, accessStatus, accessStatus === "purchase_required" ? "구매 또는 유료 열람이 필요합니다." : "현재 로그인 세션으로 열람할 수 없습니다.");
+    const isDenied = Boolean(accessStatus) && bodyText.length < 500;
+    if (accessStatus && isDenied && accessStatus !== "purchase_required") {
+      return deniedPost(link, accessStatus, "현재 로그인 세션으로 열람할 수 없습니다.");
     }
 
     const structured = await extractStructuredMetadata(page);
@@ -205,14 +250,15 @@ export async function extractPost(context: BrowserContext, link: PostLink): Prom
       title: cleanTitle(title) || `포스타입 글 ${resolvedPostId || ""}`.trim(),
       author: cleanAuthor(author),
       publishedDate: parsePostypeDate(publishedDate) || todayIsoDate(publishedDate),
-      bodyText,
+      bodyText: isDenied ? "" : bodyText,
       preview: "",
       tags: [...new Set(tags)],
       targetEvidence: link.targetEvidence,
       isAdult: await extractAdultStatus(page, resolvedPostId),
-      isPaid: /유료|구매|후원|멤버십|paid/i.test(rawText),
-      crawlStatus: "success",
-      crawlError: null,
+      isPaid: isDenied || /유료|구매|후원|멤버십|paid/i.test(rawText),
+      // A paid post still shows its title, date and rating without a purchase.
+      crawlStatus: isDenied ? "purchase_required" : "success",
+      crawlError: isDenied ? "구매 또는 유료 열람이 필요합니다." : null,
     };
   } catch (error) {
     return deniedPost(link, "error", error instanceof Error ? error.message : String(error));

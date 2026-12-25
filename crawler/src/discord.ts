@@ -13,6 +13,7 @@ export async function sendDiscord(summary: RunSummary) {
     `상태: ${statusLabel(summary.status)}`,
     `신규 발견: ${summary.foundCount}건`,
     `추가 성공: ${summary.insertedCount}건`,
+    `시리즈 새 회차 자동 공개: ${summary.publishedCount}건`,
     `신규 비공개: ${summary.reviewPendingCount}건`,
     `실패: ${summary.failedCount}건`,
   ];
@@ -24,7 +25,7 @@ export async function sendDiscord(summary: RunSummary) {
   if (summary.newPosts.length) {
     lines.push("", "신규 글:");
     summary.newPosts.slice(0, 12).forEach((post, index) => {
-      lines.push(`${index + 1}. ${post.title || "제목 없음"} / ${post.author || "작가 미상"}`);
+      lines.push(`${index + 1}. ${post.published ? "[공개] " : ""}${post.title || "제목 없음"} / ${post.author || "작가 미상"}`);
     });
     if (summary.newPosts.length > 12) lines.push(`외 ${summary.newPosts.length - 12}건`);
   } else {

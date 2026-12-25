@@ -1,5 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { inferSeriesFromTitle, titleSeriesPatch } from "./series.js";
+import type { SeriesRow } from "./series.js";
 import { optionalEnv, requiredEnv } from "./utils.js";
 import type { ExtractedPost, Source } from "./types.js";
 
@@ -90,6 +91,25 @@ export async function getExistingArchive(link: string, postypePostId: number | n
   return data?.[0] || null;
 }
 
+export async function getSeriesRows() {
+  // Supabase returns at most 1,000 rows per request.
+  const pageSize = 1000;
+  const rows: SeriesRow[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await supabase
+      .from(tableName)
+      .select("title, author, link, published_date, series_name, series_volume, serialization_status, admin_reviewed, genres, keywords, top_tags, bottom_tags")
+      .eq("is_series", true)
+      .not("series_name", "is", null)
+      .is("deleted_at", null)
+      .order("id", { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    rows.push(...((data || []) as SeriesRow[]));
+    if ((data || []).length < pageSize) return rows;
+  }
+}
+
 export async function insertArchiveRow(post: ExtractedPost, extra: Record<string, unknown>) {
   const row: Record<string, unknown> = {
     source_row_number: post.postypePostId ? `postype-${post.postypePostId}` : `postype-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -120,18 +140,20 @@ export async function insertArchiveRow(post: ExtractedPost, extra: Record<string
 
   if (error) throw error;
   if (row.serialization_status === "완결" && typeof row.series_name === "string" && row.series_name.trim()) {
-    await markSeriesComplete(row.series_name);
+    await markSeriesComplete(row.series_name, String(row.author || ""));
   }
   return data;
 }
 
-async function markSeriesComplete(seriesName: string) {
-  const { data, error } = await supabase
+async function markSeriesComplete(seriesName: string, author = "") {
+  let query = supabase
     .from(tableName)
     .update({ serialization_status: "완결" })
     .eq("series_name", seriesName.trim())
-    .is("deleted_at", null)
-    .select("id");
+    .is("deleted_at", null);
+  // Different authors can use the same series name.
+  if (author) query = query.eq("author", author);
+  const { data, error } = await query.select("id");
   if (error) throw error;
   return (data || []).length;
 }

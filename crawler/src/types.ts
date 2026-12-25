@@ -59,5 +59,6 @@ export type RunSummary = {
   reviewPendingCount: number;
   failedCount: number;
   errorMessage?: string;
-  newPosts: Array<{ title: string; author: string; link: string }>;
+  publishedCount: number;
+  newPosts: Array<{ title: string; author: string; link: string; published?: boolean }>;
 };
