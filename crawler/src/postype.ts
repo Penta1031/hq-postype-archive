@@ -41,12 +41,15 @@ export async function collectPostLinks(
   context: BrowserContext,
   sourceUrl: string,
   lookup: (link: PostLink) => Promise<KnownState>,
+  fullScan = false,
 ) {
   const page = await context.newPage();
   const seen = new Set<string>();
   const states: KnownState[] = [];
   const postLinks: PostLink[] = [];
   let pages = 0;
+  // Stays 0 when the saved login has expired, because search then hides adult posts.
+  let adult = 0;
   let stopReason = "max_pages";
   try {
     for (let pageNumber = 1; pageNumber <= MAX_PAGES; pageNumber += 1) {
@@ -56,6 +59,7 @@ export async function collectPostLinks(
       pages = pageNumber;
       for (const link of fresh) {
         seen.add(link.url);
+        if (/(?:^|\s)성인(?:\s|$)/.test(link.targetEvidence)) adult += 1;
         const state = await lookup(link);
         states.push(state);
         // Posts an admin deleted must not come back.
@@ -63,10 +67,10 @@ export async function collectPostLinks(
         postLinks.push(link);
       }
       if (!fresh.length) { stopReason = "end_of_feed"; break; }
-      if (isCaughtUp(states)) { stopReason = "caught_up"; break; }
+      if (!fullScan && isCaughtUp(states)) { stopReason = "caught_up"; break; }
     }
     console.log(`SOURCE_SCAN ${JSON.stringify({
-      pages, stopReason, seen: seen.size,
+      pages, stopReason, seen: seen.size, adult,
       new: states.filter((state) => state === "new").length,
       deleted: states.filter((state) => state === "deleted").length,
       sourceUrl,

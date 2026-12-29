@@ -200,7 +200,7 @@ async function collectConfiguredSourceLinks(context: Awaited<ReturnType<typeof c
       const existing = await getExistingArchive(link.url, link.postypePostId);
       if (!existing) return "new";
       return existing.deleted_at ? "deleted" : "known";
-    });
+    }, truthyEnv("AI_BACKFILL_UNREVIEWED"));
     links.push(...found);
     await markSourceChecked(source.source_url);
   }
