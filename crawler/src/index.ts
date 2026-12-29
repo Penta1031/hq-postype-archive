@@ -1,8 +1,8 @@
 import { sendDiscord } from "./discord.js";
 import { classificationRow, classifyPost, configureFilterTaxonomy } from "./classify.js";
-import { collectPostLinks, createPostypeContext, extractPost, isExcludedPost } from "./postype.js";
+import { collectChannelAdultLinks, collectPostLinks, createPostypeContext, extractPost, isExcludedPost } from "./postype.js";
 import { titleSeriesPatch } from "./series.js";
-import { backfillUnreviewedTitleSeries, createRun, finishRun, getEnabledSources, getExistingArchive, getFilterConfig, getUnreviewedAiCandidates, insertArchiveRow, markSourceChecked, updateArchiveRow } from "./supabase.js";
+import { archiveTitleKey, backfillUnreviewedTitleSeries, createRun, finishRun, getArchivedChannels, getEnabledSources, getExistingArchive, getFilterConfig, getUnreviewedAiCandidates, insertArchiveRow, markSourceChecked, updateArchiveRow } from "./supabase.js";
 import type { RunSummary } from "./types.js";
 import { normalizePostUrl, optionalEnv, postypePostIdFromUrl, truthyEnv, uniqueBy } from "./utils.js";
 
@@ -50,6 +50,9 @@ async function main() {
       if (!existing || existing.deleted_at) newLinks.push(link);
     }
 
+    // Oldest first, so a final volume marks the earlier ones complete.
+    newLinks.sort((a, b) => (a.postypePostId || 0) - (b.postypePostId || 0));
+
     summary.foundCount = newLinks.length;
 
     for (const link of newLinks) {
@@ -71,7 +74,14 @@ async function main() {
         }
 
         let aiPatch: Record<string, unknown>;
-        try {
+        if (post.bodyLocked) {
+          aiPatch = {
+            ai_status: "skipped",
+            ai_note: "성인 글이라 본문을 읽지 못해 AI 분류 생략",
+            is_adult: true,
+            ...titleSeriesPatch(post.title),
+          };
+        } else try {
           aiPatch = classificationRow(await classifyPost(post));
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -146,6 +156,8 @@ async function classifyExistingUnreviewed(
       if (post.crawlStatus !== "success") {
         throw new Error(post.crawlError || `본문 접근 불가: ${post.crawlStatus}`);
       }
+      // Nothing to classify until the Postype login is renewed.
+      if (post.bodyLocked) continue;
       if (isExcludedPost(post)) {
         await updateArchiveRow(row.id, { ai_status: "excluded", ai_note: "제외 대상 글로 AI 분류 생략" });
         continue;
@@ -190,7 +202,33 @@ async function collectConfiguredSourceLinks(context: Awaited<ReturnType<typeof c
     links.push(...found);
     await markSourceChecked(source.source_url);
   }
+  const excludeWords = sources.flatMap((source) =>
+    (new URL(source.source_url).searchParams.get("exclude_keywords") || "").split(/\s+/).filter(Boolean));
+  links.push(...await collectNewChannelLinks(context, [...new Set(excludeWords)]));
   return links;
+}
+
+// Adult posts stopped arriving from search after this date.
+const CHANNEL_SCAN_SINCE = "2026-08-28";
+const CHANNEL_NEW_LIMIT = 60;
+
+async function collectNewChannelLinks(
+  context: Awaited<ReturnType<typeof createPostypeContext>>["context"],
+  excludeWords: string[],
+) {
+  const channels = await getArchivedChannels();
+  const found = await collectChannelAdultLinks(context, channels.map((item) => item.handle), excludeWords, CHANNEL_SCAN_SINCE);
+  const fresh: ProcessTarget[] = [];
+  for (const link of found) {
+    // Known and admin-deleted posts are both left alone.
+    if (await getExistingArchive(link.url, link.postypePostId)) continue;
+    const titles = channels.find((item) => item.handle === link.handle)?.titles;
+    if (titles?.has(archiveTitleKey(link.title))) continue;
+    console.log(`CHANNEL_NEW ${link.handle} ${link.title}`);
+    fresh.push(link);
+  }
+  if (fresh.length > CHANNEL_NEW_LIMIT) console.warn(`CHANNEL_CAPPED ${fresh.length} -> ${CHANNEL_NEW_LIMIT}`);
+  return fresh.slice(0, CHANNEL_NEW_LIMIT);
 }
 
 function manualPostLink(rawUrl: string): ProcessTarget {

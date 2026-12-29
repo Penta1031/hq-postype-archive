@@ -41,6 +41,41 @@ export async function getFilterConfig() {
   return (data || []) as Array<{ group_name: string; options: unknown }>;
 }
 
+export function archiveTitleKey(title: string) {
+  return title.replace(/^\s*\[[^\]]{1,20}\]\s*/, "").replace(/\s+/g, "").toLowerCase();
+}
+
+// Channels of authors with at least one published post, plus the titles already
+// archived per author. Some rows only have a posty.pe short link, so the title
+// is needed to avoid adding the same post twice.
+export async function getArchivedChannels() {
+  const handles = new Map<string, Set<string>>();
+  const titlesByAuthor = new Map<string, Set<string>>();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from(tableName)
+      .select("title, author, link, admin_reviewed")
+      .is("deleted_at", null)
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) throw error;
+    for (const row of data || []) {
+      const author = String(row.author || "").trim();
+      if (!titlesByAuthor.has(author)) titlesByAuthor.set(author, new Set());
+      titlesByAuthor.get(author)?.add(archiveTitleKey(String(row.title || "")));
+      const handle = String(row.link || "").match(/postype\.com\/(@[^/?#]+)/)?.[1];
+      if (!handle || !row.admin_reviewed) continue;
+      if (!handles.has(handle)) handles.set(handle, new Set());
+      handles.get(handle)?.add(author);
+    }
+    if ((data || []).length < 1000) break;
+  }
+  return [...handles].map(([handle, authors]) => ({
+    handle,
+    titles: new Set([...authors].flatMap((author) => [...(titlesByAuthor.get(author) || [])])),
+  }));
+}
+
 export async function markSourceChecked(sourceUrl: string) {
   await supabase
     .from("postype_sources")

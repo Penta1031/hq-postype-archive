@@ -93,6 +93,75 @@ async function openAndReadPostLinks(page: Page, url: string, sourceUrl: string) 
   }
 }
 
+export type ChannelCard = { href: string; title: string; text: string; date: string; adult: boolean };
+
+// Search hides adult posts once the saved login expires, but an author's own
+// channel still lists them. Only those posts are picked up here; everything
+// else keeps coming from search.
+export function selectChannelCards(cards: ChannelCard[], excludeWords: string[], since: string) {
+  return cards.filter((card) => {
+    if (!card.adult || !/\/post\/\d+/.test(card.href)) return false;
+    const date = parsePostypeDate(card.date);
+    // Recent posts show a relative time ("6일 전") instead of a date.
+    if (date ? date < since : !card.date) return false;
+    if (PROMOTION_MARKERS.test(card.text)) return false;
+    if (excludeWords.some((word) => card.text.includes(word))) return false;
+    return hasHyeopkwaeEvidence(card.text);
+  });
+}
+
+export async function collectChannelAdultLinks(
+  context: BrowserContext,
+  handles: string[],
+  excludeWords: string[],
+  since: string,
+) {
+  const page = await context.newPage();
+  const links: Array<PostLink & { title: string; handle: string }> = [];
+  let failed = 0;
+  let empty = 0;
+  try {
+    for (const handle of handles) {
+      const channelUrl = `https://www.postype.com/${handle}?activity-type=post`;
+      try {
+        await page.goto(channelUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        await page.locator("article a[href*='/post/']").first().waitFor({ timeout: 10_000 }).catch(() => undefined);
+        await page.waitForTimeout(500);
+        const cards: ChannelCard[] = await page.locator("article").evaluateAll((articles) => articles.map((article) => {
+          const heading = article.querySelector("a[href*='/post/']") as HTMLAnchorElement | null;
+          return {
+            href: heading?.href || "",
+            title: (article.querySelector("h2")?.textContent || "").trim(),
+            text: (article as HTMLElement).innerText || "",
+            date: (article.querySelector("time")?.textContent || "").trim(),
+            adult: Array.from(article.querySelectorAll("*"))
+              .some((node) => !node.children.length && (node.textContent || "").trim() === "성인"),
+          };
+        }));
+        if (!cards.length) empty += 1;
+        for (const card of selectChannelCards(cards, excludeWords, since)) {
+          const url = normalizePostUrl(card.href, channelUrl);
+          links.push({
+            url,
+            postypePostId: postypePostIdFromUrl(url),
+            sourceUrl: channelUrl,
+            targetEvidence: compactText(card.text, 2_500),
+            title: card.title,
+            handle,
+          });
+        }
+      } catch (error) {
+        failed += 1;
+        console.warn(`CHANNEL_FAILED ${handle}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    console.log(`CHANNEL_SCAN ${JSON.stringify({ channels: handles.length, failed, empty, adultPosts: links.length })}`);
+    return uniqueBy(links, (item) => item.url);
+  } finally {
+    await page.close();
+  }
+}
+
 async function settleAndScroll(page: Page) {
   await page.waitForTimeout(1500);
   for (let index = 0; index < 4; index += 1) {
@@ -206,6 +275,7 @@ export async function extractPost(context: BrowserContext, link: PostLink): Prom
       author: cleanAuthor(author),
       publishedDate: parsePostypeDate(publishedDate) || todayIsoDate(publishedDate),
       bodyText,
+      bodyLocked: isAdultLocked(rawText),
       preview: "",
       tags: [...new Set(tags)],
       targetEvidence: link.targetEvidence,
@@ -327,6 +397,10 @@ async function firstText(page: Page, selectors: string[], attr?: string) {
   return "";
 }
 
+export function isAdultLocked(text: string) {
+  return /성인\s*콘텐츠는\s*본인\s*인증/.test(text);
+}
+
 function accessProblem(text: string) {
   if (/구매해야|구매 후|유료 글|결제가 필요|판매 중지/.test(text)) return "purchase_required" as const;
   if (/로그인이 필요|열람할 수 없|접근할 수 없|권한이 없|비공개/.test(text)) return "access_denied" as const;
@@ -342,6 +416,7 @@ function deniedPost(link: PostLink, status: ExtractedPost["crawlStatus"], messag
     author: "",
     publishedDate: null,
     bodyText: "",
+    bodyLocked: false,
     preview: "",
     tags: [],
     targetEvidence: link.targetEvidence,

@@ -24,6 +24,8 @@ export type ExtractedPost = {
   author: string;
   publishedDate: string | null;
   bodyText: string;
+  // Adult posts show only the title and tags without a verified login.
+  bodyLocked: boolean;
   preview: string;
   tags: string[];
   targetEvidence: string;
