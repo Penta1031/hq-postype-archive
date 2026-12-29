@@ -58,8 +58,8 @@ export async function collectPostLinks(
         seen.add(link.url);
         const state = await lookup(link);
         states.push(state);
-        // Later pages must not bring back older posts an admin deleted.
-        if (state === "deleted" && pageNumber > 1) continue;
+        // Posts an admin deleted must not come back.
+        if (state === "deleted") continue;
         postLinks.push(link);
       }
       if (!fresh.length) { stopReason = "end_of_feed"; break; }

@@ -47,7 +47,8 @@ async function main() {
     const newLinks: ProcessTarget[] = [];
     for (const link of candidates) {
       const existing = await getExistingArchive(link.url, link.postypePostId);
-      if (!existing || existing.deleted_at) newLinks.push(link);
+      // A post an admin deleted stays deleted unless its link is entered by hand.
+      if (!existing || (manualPostUrl && existing.deleted_at)) newLinks.push(link);
     }
 
     // Oldest first, so a final volume marks the earlier ones complete.

@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { inferSeriesFromTitle, titleSeriesPatch } from "./series.js";
-import { optionalEnv, requiredEnv } from "./utils.js";
+import { optionalEnv, requiredEnv, uniqueBy } from "./utils.js";
 import type { ExtractedPost, Source } from "./types.js";
 
 const supabaseUrl = requiredEnv("SUPABASE_URL");
@@ -155,16 +155,19 @@ export async function insertArchiveRow(post: ExtractedPost, extra: Record<string
 
   if (error) throw error;
   if (row.serialization_status === "완결" && typeof row.series_name === "string" && row.series_name.trim()) {
-    await markSeriesComplete(row.series_name);
+    await markSeriesComplete(row.series_name, String(row.author || ""));
   }
   return data;
 }
 
-async function markSeriesComplete(seriesName: string) {
+// Different authors can use the same series name.
+async function markSeriesComplete(seriesName: string, author: string) {
+  if (!author.trim()) return 0;
   const { data, error } = await supabase
     .from(tableName)
     .update({ serialization_status: "완결" })
     .eq("series_name", seriesName.trim())
+    .eq("author", author.trim())
     .is("deleted_at", null)
     .select("id");
   if (error) throw error;
@@ -207,6 +210,7 @@ export async function getUnreviewedAiCandidates(includeSkipped: boolean, limit: 
 type UnreviewedSeriesCandidate = {
   id: number;
   title: string;
+  author: string | null;
   is_series: boolean | null;
   serialization_status: string | null;
 };
@@ -214,7 +218,7 @@ type UnreviewedSeriesCandidate = {
 export async function backfillUnreviewedTitleSeries() {
   const { data, error } = await supabase
     .from(tableName)
-    .select("id, title, is_series, serialization_status")
+    .select("id, title, author, is_series, serialization_status")
     .eq("admin_reviewed", false)
     .is("deleted_at", null)
     .order("id", { ascending: true })
@@ -240,12 +244,14 @@ export async function backfillUnreviewedTitleSeries() {
     if (updateError) throw updateError;
   }
 
-  const completedSeriesNames = [...new Set(inferredRows
+  const completedSeries = uniqueBy(inferredRows
     .filter(({ inferred }) => inferred?.seriesVolume === "下" && inferred.seriesName)
-    .map(({ inferred }) => inferred?.seriesName || ""))];
+    .map(({ row, inferred }) => ({ seriesName: inferred?.seriesName || "", author: String(row.author || "") })),
+    (item) => JSON.stringify(item));
+  const completedSeriesNames = completedSeries.map((item) => item.seriesName);
   let completedRows = 0;
-  for (const seriesName of completedSeriesNames) {
-    completedRows += await markSeriesComplete(seriesName);
+  for (const { seriesName, author } of completedSeries) {
+    completedRows += await markSeriesComplete(seriesName, author);
   }
 
   return {
