@@ -165,6 +165,7 @@ async function classifyExistingUnreviewed(
       }
       await updateArchiveRow(row.id, {
         ...classificationRow(await classifyPost(post)),
+        is_paid: post.isPaid,
         crawled_at: new Date().toISOString(),
         crawl_status: "success",
         crawl_error: null,

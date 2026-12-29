@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { inferSeriesFromTitle } from "./series.js";
-import { adultStatusFromSerialized, isAdultLocked, selectChannelCards } from "./postype.js";
+import { todayIsoDate } from "./utils.js";
+import { adultStatusFromSerialized, isAdultLocked, paidStatusFromSerialized, selectChannelCards } from "./postype.js";
 
 const cases = [
   ["폭망(I Like You) 上", "폭망(I Like You)", "上", "연재중"],
@@ -40,5 +41,12 @@ assert.equal(picked({ text: "[학쾌] 다른 글" }), 0);
 assert.equal(picked({ text: "혚쾌 학쾌" }), 0);
 assert.equal(picked({ text: "수인 이승협 유회승" }), 1);
 assert.equal(isAdultLocked("성인 콘텐츠는 본인 인증 완료 및\n성인 콘텐츠 열람을 허용해야"), true);
+
+assert.equal(paidStatusFromSerialized('{\\"postId\\":1,\\"price\\":0}', 1), false);
+assert.equal(paidStatusFromSerialized('{\\"postId\\":1,\\"price\\":500}', 1), true);
+assert.equal(paidStatusFromSerialized('{\\"postId\\":2,\\"price\\":500}', 1), null);
+assert.equal(todayIsoDate("2026-12-23T15:00:00Z"), "2026-12-24");
+assert.equal(todayIsoDate("2026-12-24T00:00:00+09:00"), "2026-12-24");
+assert.equal(todayIsoDate("2026-12-24"), "2026-12-24");
 
 console.log("title series inference and adult status tests passed");

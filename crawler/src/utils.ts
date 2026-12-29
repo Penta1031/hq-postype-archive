@@ -61,7 +61,8 @@ export function todayIsoDate(value: string | null | undefined) {
   if (!value) return null;
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString().slice(0, 10);
+  // Postype dates are Korean time; plain UTC would move early posts a day back.
+  return new Date(parsed.getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 export function joinList(values: unknown) {

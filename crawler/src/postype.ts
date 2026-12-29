@@ -280,7 +280,7 @@ export async function extractPost(context: BrowserContext, link: PostLink): Prom
       tags: [...new Set(tags)],
       targetEvidence: link.targetEvidence,
       isAdult: await extractAdultStatus(page, resolvedPostId),
-      isPaid: /유료|구매|후원|멤버십|paid/i.test(rawText),
+      isPaid: await extractPaidStatus(page, resolvedPostId, accessStatus === "purchase_required"),
       crawlStatus: "success",
       crawlError: null,
     };
@@ -317,6 +317,22 @@ export function adultStatusFromSerialized(serialized: string, postypePostId: num
   if (start < 0) return null;
   const match = normalized.slice(start, start + 20_000).match(/"adult"\s*:\s*(true|false)/i);
   return match ? match[1].toLowerCase() === "true" : null;
+}
+
+async function extractPaidStatus(page: Page, postypePostId: number | null, fallback: boolean) {
+  const scripts = await page.locator("script").allTextContents().catch(() => []);
+  return paidStatusFromSerialized(scripts.join("\n"), postypePostId) ?? fallback;
+}
+
+// Free posts also show a donation button and prices of other posts, so only the
+// price stored with this post counts.
+export function paidStatusFromSerialized(serialized: string, postypePostId: number | null) {
+  if (!postypePostId) return null;
+  const normalized = serialized.replace(/\\"/g, '"');
+  const start = normalized.indexOf(`"postId":${postypePostId}`);
+  if (start < 0) return null;
+  const match = normalized.slice(start, start + 20_000).match(/"price"\s*:\s*(\d+)/);
+  return match ? Number(match[1]) > 0 : null;
 }
 
 async function extractStructuredMetadata(page: Page) {
